@@ -84,9 +84,7 @@ def test_audit_not_eligible_lists_missing():
 
 
 def test_audit_recommended_is_not_blocking():
-    res = audit_student_eligibility(
-        "SD_321", [], {"SD_321": []}, {"SD_321": ["SD_212", "SD_211"]}
-    )
+    res = audit_student_eligibility("SD_321", [], {"SD_321": []}, {"SD_321": ["SD_212", "SD_211"]})
     assert res["eligible"] is True
     assert res["status"] == "eligible_with_reservations"
     assert res["missing_recommended"] == ["SD_211", "SD_212"]

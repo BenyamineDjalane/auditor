@@ -19,7 +19,9 @@ SYLLABUS_DATA_DIRECTORY = os.getenv("SYLLABUS_DATA_DIRECTORY", "./data/syllabus"
 
 UE_CODE_RE = re.compile(r"\b([A-Z]{2,4}_\d{3})\b")
 _CODE_UE_HEADER_RE = re.compile(r"\*\*Code UE\*\*\s*:\s*([A-Z0-9_-]+)")
-_PREREQ_SECTION_RE = re.compile(r"^##\s*\d*\.?\s*Prérequis[^\n]*\n(.*?)(?=^##\s|\Z)", re.M | re.S)
+_PREREQ_SECTION_RE = re.compile(
+    r"^##\s*\d*\.?\s*Prérequis[^\n]*\n(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL
+)
 _UE_PREREQ_LINE_RE = re.compile(
     r"UE\s+préalables?\s+(obligatoires?|recommandées?)\s*:", re.IGNORECASE
 )
@@ -46,7 +48,11 @@ def parse_prerequisites(section_text: str) -> PrereqEntry:
         codes = UE_CODE_RE.findall(line)
 
         if kind_match:
-            bucket = "mandatory" if kind_match.group(1).lower().startswith("obligatoire") else "recommended"
+            bucket = (
+                "mandatory"
+                if kind_match.group(1).lower().startswith("obligatoire")
+                else "recommended"
+            )
             result[bucket].extend(c for c in codes if c not in result[bucket])
         elif codes:
             # Mention d'UE sans mot-clé « obligatoire » (ex: « TC_101 ou notions de ... ») :
@@ -79,6 +85,27 @@ def load_prerequisites_map(directory_path: str = SYLLABUS_DATA_DIRECTORY) -> dic
             continue
         prereqs[code_match.group(1)] = parse_prerequisites(extract_prerequisite_section(content))
     return prereqs
+
+
+_TITLE_RE = re.compile(r"^#\s*Syllabus\s*:\s*(.+)$", re.MULTILINE)
+_RESPONSABLE_RE = re.compile(r"\*\*Responsable\*\*\s*:\s*([^(\n\r]+)")
+
+
+def load_ue_catalog(directory_path: str = SYLLABUS_DATA_DIRECTORY) -> dict[str, dict[str, str]]:
+    """Construit {code_ue: {"title": ..., "responsable": ...}} à partir des en-têtes de syllabus."""
+    catalog: dict[str, dict[str, str]] = {}
+    for file_path in sorted(Path(directory_path).glob("*.md")):
+        content = file_path.read_text(encoding="utf-8")
+        code_match = _CODE_UE_HEADER_RE.search(content)
+        if not code_match:
+            continue
+        title = _TITLE_RE.search(content)
+        resp = _RESPONSABLE_RE.search(content)
+        catalog[code_match.group(1)] = {
+            "title": title.group(1).strip() if title else "",
+            "responsable": resp.group(1).strip() if resp else "",
+        }
+    return catalog
 
 
 def build_prereq_graph(
@@ -117,7 +144,7 @@ def detect_prerequisite_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
         stack.append(node)
         for dep in graph.get(node, []):
             if color[dep] == GREY:
-                cycle = stack[stack.index(dep):]
+                cycle = stack[stack.index(dep) :]
                 # Normalisation : rotation qui commence par le plus petit code
                 i = cycle.index(min(cycle))
                 key = tuple(cycle[i:] + cycle[:i])
@@ -284,7 +311,9 @@ def extract_ue_codes(query: str) -> dict[str, Any]:
         inherits = prev_was_validation and not _TARGET_KW.search(between) and len(between) < 25
         if _PASSED_KW.search(context) or inherits:
             prev_was_validation = True
-            (not_passed if _NEGATION.search(context if not inherits else between) else passed).append(code)
+            (
+                not_passed if _NEGATION.search(context if not inherits else between) else passed
+            ).append(code)
             continue
         prev_was_validation = False
         if target is None and _TARGET_KW.search(context):
@@ -296,7 +325,7 @@ def extract_ue_codes(query: str) -> dict[str, Any]:
         pool = [c for c in candidates if c not in passed] or not_passed
         target = pool[0] if pool else None
 
-    dedup = lambda xs: list(dict.fromkeys(xs))  # noqa: E731
+    dedup = lambda xs: list(dict.fromkeys(xs))
     return {
         "target_ue": target,
         "passed_ues": dedup(c for c in passed if c != target),
@@ -308,6 +337,7 @@ def extract_ue_codes(query: str) -> dict[str, Any]:
 # 5. Point d'entrée appelé par le nœud LangGraph
 # --------------------------------------------------------------------------- #
 _PREREQS_CACHE: dict[str, dict[str, PrereqEntry]] = {}
+_CATALOG_CACHE: dict[str, dict[str, dict[str, str]]] = {}
 
 
 def _get_prereqs_map(directory_path: str) -> dict[str, PrereqEntry]:
@@ -316,11 +346,21 @@ def _get_prereqs_map(directory_path: str) -> dict[str, PrereqEntry]:
     return _PREREQS_CACHE[directory_path]
 
 
+def _get_catalog(directory_path: str) -> dict[str, dict[str, str]]:
+    if directory_path not in _CATALOG_CACHE:
+        try:
+            _CATALOG_CACHE[directory_path] = load_ue_catalog(directory_path)
+        except OSError:
+            _CATALOG_CACHE[directory_path] = {}
+    return _CATALOG_CACHE[directory_path]
+
+
 def process_domain_logic(
     query: str,
     retrieved_docs: list[Any],
     prereqs_full: dict[str, PrereqEntry] | None = None,
     passed_ues: list[str] | None = None,
+    catalog: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Pipeline déterministe complet : extraction -> graphe -> audit."""
     if prereqs_full is None:
@@ -328,6 +368,8 @@ def process_domain_logic(
             prereqs_full = _get_prereqs_map(SYLLABUS_DATA_DIRECTORY)
         except FileNotFoundError:
             prereqs_full = {}
+    if catalog is None:
+        catalog = _get_catalog(SYLLABUS_DATA_DIRECTORY)
 
     # Les chunks RAG complètent/écrasent la carte (source de vérité récupérée).
     for doc in retrieved_docs:
@@ -352,6 +394,15 @@ def process_domain_logic(
     audit = audit_student_eligibility(target, passed, mandatory_graph, recommended_map)
     audit["skills_to_review"] = prereqs_full.get(target, {}).get("skills", [])
     audit["passed_ues"] = passed
+    # Contrôle global des cycles sur tout le catalogue (arêtes obligatoires + recommandées)
+    audit["catalog_cycles"] = detect_prerequisite_cycles(
+        build_prereq_graph(prereqs_full, include_recommended=True)
+    )
+    involved = {target, *audit["required"], *audit["recommended"], *audit["learning_path"]}
+    audit["ue_titles"] = {
+        c: catalog[c]["title"] for c in involved if c in catalog and catalog[c]["title"]
+    }
+    audit["responsable"] = catalog.get(target, {}).get("responsable", "")
     audit["documents_analyzed"] = len(retrieved_docs)
     audit["summary"] = format_domain_response(audit)
     return audit
@@ -361,7 +412,7 @@ def format_domain_response(tool_results: dict[str, Any]) -> str:
     """Réponse déterministe de secours (si le SLM est indisponible)."""
     status = tool_results.get("status")
     if status in (None, "no_target") or "target_ue" not in tool_results:
-        return tool_results.get("summary", "Aucune UE cible identifiée.")
+        return str(tool_results.get("summary", "Aucune UE cible identifiée."))
 
     ue = tool_results["target_ue"]
     if status == "unknown_ue":
@@ -371,19 +422,30 @@ def format_domain_response(tool_results: dict[str, Any]) -> str:
     if status == "not_eligible":
         lines.append(f"Inscription à {ue} BLOQUÉE.")
         if tool_results.get("missing_mandatory"):
-            lines.append("Prérequis obligatoires manquants : " + ", ".join(tool_results["missing_mandatory"]) + ".")
-        if len(tool_results.get("learning_path", [])) > len(tool_results.get("missing_mandatory", [])):
-            lines.append("Ordre de suivi conseillé : " + " -> ".join(tool_results["learning_path"]) + ".")
+            lines.append(
+                "Prérequis obligatoires manquants : "
+                + ", ".join(tool_results["missing_mandatory"])
+                + "."
+            )
+        if len(tool_results.get("learning_path", [])) > len(
+            tool_results.get("missing_mandatory", [])
+        ):
+            lines.append(
+                "Ordre de suivi conseillé : " + " -> ".join(tool_results["learning_path"]) + "."
+            )
         for cycle in tool_results.get("cycles", []):
             lines.append("Dépendance circulaire détectée : " + " -> ".join(cycle) + ".")
     elif status == "eligible_with_reservations":
         lines.append(f"Inscription à {ue} POSSIBLE (aucun prérequis obligatoire manquant).")
         lines.append(
             "UE recommandées non validées (non bloquant) : "
-            + ", ".join(tool_results["missing_recommended"]) + "."
+            + ", ".join(tool_results["missing_recommended"])
+            + "."
         )
     else:
-        lines.append(f"Inscription à {ue} POSSIBLE : tous les prérequis obligatoires sont couverts.")
+        lines.append(
+            f"Inscription à {ue} POSSIBLE : tous les prérequis obligatoires sont couverts."
+        )
 
     skills = tool_results.get("skills_to_review") or []
     if skills:
